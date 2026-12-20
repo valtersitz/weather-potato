@@ -1224,9 +1224,11 @@ void performOTA(const String& firmwareUrl) {
   animationActive = false;
   seqActive       = false;
 
+#if !NO_LED_BUZZER
   // Visual indicator: dim blue on all LEDs
   for (int i = 0; i < NUM_LEDS; i++) strip.setPixelColor(i, strip.Color(0, 0, 50));
   strip.show();
+#endif
 
   sendOTAStatus("starting", 0);
 
@@ -1246,9 +1248,11 @@ void performOTA(const String& firmwareUrl) {
     Serial.printf("[OTA] HTTP error: %d\n", httpCode);
     sendOTAStatus("error", 0, ("HTTP " + String(httpCode)).c_str());
     http.end();
+#if !NO_LED_BUZZER
     // Restore LEDs to off
     for (int i = 0; i < NUM_LEDS; i++) strip.setPixelColor(i, 0);
     strip.show();
+#endif
     return;
   }
 
@@ -1289,12 +1293,14 @@ void performOTA(const String& firmwareUrl) {
         if (prog >= lastProgress + 5) {
           lastProgress = prog - (prog % 5);
           sendOTAStatus("downloading", lastProgress);
+#if !NO_LED_BUZZER
           int litLeds = (int)(NUM_LEDS * (float)written / contentLength);
           for (int i = 0; i < NUM_LEDS; i++)
             strip.setPixelColor(i, i < litLeds
               ? strip.Color(0, 80, 0)   // green = written
               : strip.Color(0, 0, 40)); // blue  = pending
           strip.show();
+#endif
         }
       }
     } else {
@@ -1304,9 +1310,11 @@ void performOTA(const String& firmwareUrl) {
 
   if (Update.end(true)) {
     Serial.printf("[OTA] ✅ Success! Wrote %u bytes — restarting.\n", written);
+#if !NO_LED_BUZZER
     // All green
     for (int i = 0; i < NUM_LEDS; i++) strip.setPixelColor(i, strip.Color(0, 120, 0));
     strip.show();
+#endif
     sendOTAStatus("success", 100);
     delay(1000);
     ESP.restart();
@@ -1315,8 +1323,10 @@ void performOTA(const String& firmwareUrl) {
     Serial.println("[OTA] ❌ Update.end failed: " + err);
     sendOTAStatus("error", lastProgress, err.c_str());
     http.end();
+#if !NO_LED_BUZZER
     for (int i = 0; i < NUM_LEDS; i++) strip.setPixelColor(i, 0);
     strip.show();
+#endif
   }
 
   http.end();
@@ -1596,10 +1606,16 @@ void factoryReset() {
 
   // Three quick white flashes to confirm
   for (int i = 0; i < 3; i++) {
+#if !NO_LED_BUZZER
     for (int j = 0; j < NUM_LEDS; j++) strip.setPixelColor(j, strip.Color(255, 255, 255));
-    strip.show(); delay(200);
+    strip.show();
+#endif
+    delay(200);
+#if !NO_LED_BUZZER
     for (int j = 0; j < NUM_LEDS; j++) strip.setPixelColor(j, 0);
-    strip.show(); delay(200);
+    strip.show();
+#endif
+    delay(200);
   }
 
   prefs.begin("potato", false);
@@ -1629,13 +1645,17 @@ void setup() {
   Serial.println("MAC Address: " + WiFi.macAddress());
 
   // Setup hardware
+#if !NO_CAP_TOUCH
   pinMode(CAP_SENSOR_PIN, INPUT);
-  pinMode(BUZZER_PIN, OUTPUT);
+#endif
   pinMode(BOOT_BTN_PIN, INPUT_PULLUP);  // GPIO0 BOOT button — active LOW
 
 #if HAS_SCREEN
   Display::init();
 #endif
+
+#if !NO_LED_BUZZER
+  pinMode(BUZZER_PIN, OUTPUT);
 
   // Initialize NeoPixel
   strip.begin();
@@ -1659,6 +1679,10 @@ void setup() {
   };
   ESP_ERROR_CHECK(ledc_timer_config(&ledc_timer));
 
+  // CRITICAL on the diymore ESP32-S3 board: BUZZER_PIN (GPIO21) is that
+  // board's QSPI_D0 display data line. This whole block is why NO_LED_BUZZER
+  // exists — binding GPIO21 to the buzzer's LEDC channel here would fight
+  // the display bus for the pin and corrupt the screen.
   ledc_channel_config_t ledc_channel = {
     .gpio_num = BUZZER_PIN,
     .speed_mode = BUZZER_MODE,
@@ -1669,6 +1693,7 @@ void setup() {
     .hpoint = 0
   };
   ESP_ERROR_CHECK(ledc_channel_config(&ledc_channel));
+#endif
 
   Serial.println("Hardware setup complete");
 
@@ -1994,12 +2019,14 @@ void loop() {
       }
       unsigned long held = currentTime - btnPressStart;
 
+#if !NO_LED_BUZZER
       // Draw red progress ring: one LED per ~833 ms (12 LEDs × 833 ms = ~10 s)
       int litLeds = min(NUM_LEDS, (int)(held * NUM_LEDS / 10000) + 1);
       for (int i = 0; i < NUM_LEDS; i++) {
         strip.setPixelColor(i, i < litLeds ? strip.Color(200, 0, 0) : 0);
       }
       strip.show();
+#endif
 
       if (held >= 10000) {
         factoryReset();  // does not return
@@ -2010,8 +2037,10 @@ void loop() {
         Serial.println("[BTN] BOOT released — factory reset cancelled");
         btnPressStart = 0;
         btnIndicatorActive = false;
+#if !NO_LED_BUZZER
         for (int i = 0; i < NUM_LEDS; i++) strip.setPixelColor(i, 0);
         strip.show();
+#endif
       }
     }
   }
@@ -2035,6 +2064,7 @@ void loop() {
   }
 #endif
 
+#if !NO_CAP_TOUCH
   // Handle capacitive touch for weather display
   // Debounce: signal must stay HIGH for 50 ms before triggering.
   // After trigger, 10 s cooldown to prevent repeated firing.
@@ -2068,6 +2098,7 @@ void loop() {
   } else {
     touchHighStart = 0; // reset if signal drops below threshold
   }
+#endif  // !NO_CAP_TOUCH
 
   // Continue animation if active (skip while factory-reset indicator is running)
   if (animationActive && !btnIndicatorActive) {
@@ -2193,7 +2224,9 @@ void parseExtendedWeather(JsonDocument &doc) {
     extendedWeather.dayPrecipMm = daily["precipitation_sum"][0].as<float>();
   }
 
-  extendedWeather.lastUpdateHHMM = getCurrentISOTime().substring(11, 16);
+  char hhmm[6];
+  snprintf(hhmm, sizeof(hhmm), "%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
+  extendedWeather.lastUpdateHHMM = String(hhmm);
 }
 
 // Bundles the current + extended weather globals into the shape the
@@ -2246,6 +2279,9 @@ uint32_t getTemperatureColor(int temperature) {
 }
 
 void setLEDRGB(int temperature) {
+#if NO_LED_BUZZER
+  return;  // No NeoPixel ring on bedside builds
+#endif
   const unsigned long TOTAL_DUR   = 12000; // 12 s total
   const unsigned long FLASH_DUR   =   200; // 200 ms white flash
   const unsigned long UPDATE_INT  =    80; // ~12.5 fps
@@ -2398,6 +2434,9 @@ void setLEDRGB(int temperature) {
 // Vibrato uses a triangle LFO: freq oscillates ±vibDepth at 1 Hz/step
 // every vibRate ms.
 void startWeatherMelody(String condition) {
+#if NO_LED_BUZZER
+  return;  // No buzzer on bedside builds
+#endif
   // Static to avoid 2.5 KB of stack allocation on each call.
   static int f[SEQ_MAX], d[SEQ_MAX], du[SEQ_MAX], vd[SEQ_MAX], vr[SEQ_MAX];
   int n = 0;
@@ -2607,6 +2646,9 @@ void startWeatherMelody(String condition) {
 
 // Must be called every loop iteration to advance the note sequencer.
 void updateBuzzer() {
+#if NO_LED_BUZZER
+  return;  // No buzzer on bedside builds
+#endif
   if (!seqActive) return;
   unsigned long now = millis();
 

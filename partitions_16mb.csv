@@ -1,0 +1,13 @@
+# Weather Potato — diymore ESP32-S3 board, 16 MB flash
+#
+# Reuses the same partition *roles* as partitions.csv (nvs/otadata/app0/app1/
+# spiffs) but with much more headroom per app slot, since the 4 MB table's
+# app slots were already at 94.7% flash usage on the plain ESP32 build before
+# this board's QSPI display driver + LovyanGFX were added on top.
+#
+# Name,   Type, SubType, Offset,     Size,
+nvs,      data, nvs,     0x9000,     0x5000,
+otadata,  data, ota,     0xe000,     0x2000,
+app0,     app,  ota_0,   0x10000,    0x600000,
+app1,     app,  ota_1,   0x610000,   0x600000,
+spiffs,   data, spiffs,  0xc10000,   0x300000,
