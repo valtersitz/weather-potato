@@ -14,6 +14,10 @@
 #include <WebSocketsClient.h>
 #include <Preferences.h>
 
+#if HAS_SCREEN
+#include "display/display_driver.h"
+#endif
+
 // TLS trust bundle for Railway (Let's Encrypt)
 // Chain: *.up.railway.app → R13 (intermediate) → ISRG Root X1 (root)
 // mbedtls on ESP32 needs the full chain when it can't fetch intermediates dynamically.
@@ -1565,6 +1569,10 @@ void setup() {
   pinMode(BUZZER_PIN, OUTPUT);
   pinMode(BOOT_BTN_PIN, INPUT_PULLUP);  // GPIO0 BOOT button — active LOW
 
+#if HAS_SCREEN
+  Display::init();
+#endif
+
   // Initialize NeoPixel
   strip.begin();
   strip.show();
@@ -1944,6 +1952,31 @@ void loop() {
     }
   }
 
+#if HAS_SCREEN
+  // Bedside screen has no battery to save, so it refreshes on its own
+  // schedule instead of waiting for a touch (unlike the potato's LED,
+  // which only animates on press). 15 min, aligned to boot rather than
+  // wall-clock quarter hours for this first pass.
+  {
+    static unsigned long lastScreenFetch = 0;
+    const unsigned long screenRefreshMs = 15UL * 60UL * 1000UL;
+    if (WiFi.status() == WL_CONNECTED &&
+        (lastScreenFetch == 0 || millis() - lastScreenFetch >= screenRefreshMs)) {
+      lastScreenFetch = millis();
+      getWeatherForecast(weatherSymbol, currentTemperature);
+      interpretWeatherSymbol(weatherSymbol, currentTemperature);
+
+      Display::WeatherData screenData;
+      screenData.temperatureC = currentTemperature;
+      screenData.weatherCode = weatherSymbol;
+      screenData.condition = lastWeatherCondition;
+      screenData.wifiConnected = true;
+      screenData.lastUpdateTime = getCurrentISOTime().substring(11, 16);
+      Display::drawMainScreen(screenData);
+    }
+  }
+#endif
+
   // Handle capacitive touch for weather display
   // Debounce: signal must stay HIGH for 50 ms before triggering.
   // After trigger, 10 s cooldown to prevent repeated firing.
@@ -1963,6 +1996,18 @@ void loop() {
         getWeatherForecast(weatherSymbol, currentTemperature);
         interpretWeatherSymbol(weatherSymbol, currentTemperature);
         setLEDRGB(currentTemperature);
+
+#if HAS_SCREEN
+        {
+          Display::WeatherData screenData;
+          screenData.temperatureC = currentTemperature;
+          screenData.weatherCode = weatherSymbol;
+          screenData.condition = lastWeatherCondition;
+          screenData.wifiConnected = true;
+          screenData.lastUpdateTime = getCurrentISOTime().substring(11, 16);
+          Display::drawMainScreen(screenData);
+        }
+#endif
 
         // Push weather update to PWA via relay
         if (wsConnected) {
