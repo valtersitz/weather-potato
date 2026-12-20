@@ -174,6 +174,25 @@ int currentTemperature;
 // Open-Meteo API (free, no key required)
 const char* weatherApiBase = "https://api.open-meteo.com/v1/forecast";
 
+#if HAS_SCREEN
+// Extended fields for the bedside screen (feels-like, humidity, rain chance,
+// day forecast). Fetched alongside temperature_2m/weather_code in
+// getWeatherForecast() — kept out of the default potato build, which has no
+// use for them, to leave its request/parsing untouched.
+struct ExtendedWeather {
+  float feelsLikeC = 0;
+  int humidityPct = 0;
+  int rainChance1hPct = 0;
+  float rainNext1hMm = 0;
+  float dayMinC = 0;
+  float dayMaxC = 0;
+  int dayWeatherCode = -1;
+  float dayPrecipMm = 0;
+  String lastUpdateHHMM;
+};
+ExtendedWeather extendedWeather;
+#endif
+
 // NTP
 const char* ntpServer = "pool.ntp.org";
 const long gmtOffset_sec = 3600;
@@ -216,11 +235,16 @@ void setupWiFiAP();
 void connectToWiFiViaBLE();
 void getWeatherForecast(int &code, int &temperature);
 void parseWeatherSymbol(JsonDocument &doc, int &code, int &temperature);
+#if HAS_SCREEN
+void parseExtendedWeather(JsonDocument &doc);
+Display::WeatherData buildScreenData(bool wifiConnected);
+#endif
 void startWeatherMelody(String condition);
 void updateBuzzer();
 uint32_t getTemperatureColor(int temperature);
 void setLEDRGB(int temperature);
 void interpretWeatherSymbol(int code, int temperature);
+void pushWeatherToPWA();
 void addCORSHeaders();
 void handleCORSPreflight();
 void handleRootPage();
@@ -385,7 +409,12 @@ void setupBLE() {
   String deviceInfo = "{";
   deviceInfo += "\"device_id\":\"" + deviceId + "\",";
   deviceInfo += "\"mac_address\":\"" + WiFi.macAddress() + "\",";
-  deviceInfo += "\"firmware_version\":\"1.0.0\"";
+  deviceInfo += "\"firmware_version\":\"1.0.0\",";
+#if HAS_SCREEN
+  deviceInfo += "\"has_screen\":true";
+#else
+  deviceInfo += "\"has_screen\":false";
+#endif
   deviceInfo += "}";
   deviceInfoChar->setValue(deviceInfo.c_str());
 
@@ -599,7 +628,12 @@ void handleHealthEndpoint() {
   response += "\"device_id\":\"" + deviceId + "\",";
   response += "\"status\":\"ready\",";
   response += "\"firmware_version\":\"1.0.0\",";
-  response += "\"local_ip\":\"" + WiFi.localIP().toString() + "\"";
+  response += "\"local_ip\":\"" + WiFi.localIP().toString() + "\",";
+#if HAS_SCREEN
+  response += "\"has_screen\":true";
+#else
+  response += "\"has_screen\":false";
+#endif
   response += "}";
 
   Serial.print("   Response: ");
@@ -941,6 +975,11 @@ void handleDeviceInfo() {
   response += "\"firmware_version\":\"1.0.0\",";
   response += "\"ap_ssid\":\"" + String(apSSID) + "\",";
   response += "\"ap_ip\":\"" + WiFi.softAPIP().toString() + "\",";
+#if HAS_SCREEN
+  response += "\"has_screen\":true,";
+#else
+  response += "\"has_screen\":false,";
+#endif
   response += "\"mode\":\"AP\"";
   response += "}";
 
@@ -1304,10 +1343,15 @@ String processLocalRequest(const char* method, const char* path, JsonVariant bod
     doc["status"] = "ready";
     doc["firmware_version"] = "1.0.0";
     doc["local_ip"] = WiFi.localIP().toString();
+#if HAS_SCREEN
+    doc["has_screen"] = true;
+#else
+    doc["has_screen"] = false;
+#endif
     serializeJson(doc, response);
 
   } else if (strcmp(path, "/weather") == 0) {
-    StaticJsonDocument<512> doc;
+    StaticJsonDocument<768> doc;
     doc["device_id"] = deviceId;
     doc["condition"] = lastWeatherCondition;
     doc["temperature"] = lastTemperature;
@@ -1318,6 +1362,21 @@ String processLocalRequest(const char* method, const char* path, JsonVariant bod
     location["longitude"] = longitude;
 
     doc["timestamp"] = millis();
+
+#if HAS_SCREEN
+    // Presence of this object is also how the PWA tells a screen-equipped
+    // potato apart from a plain one, without needing a separate lookup.
+    JsonObject extended = doc.createNestedObject("extended");
+    extended["feels_like"] = extendedWeather.feelsLikeC;
+    extended["humidity"] = extendedWeather.humidityPct;
+    extended["rain_chance_1h"] = extendedWeather.rainChance1hPct;
+    extended["rain_next_1h_mm"] = extendedWeather.rainNext1hMm;
+    extended["day_min"] = extendedWeather.dayMinC;
+    extended["day_max"] = extendedWeather.dayMaxC;
+    extended["day_weather_code"] = extendedWeather.dayWeatherCode;
+    extended["day_precip_mm"] = extendedWeather.dayPrecipMm;
+#endif
+
     serializeJson(doc, response);
 
   } else if (strcmp(path, "/device-info") == 0) {
@@ -1325,6 +1384,11 @@ String processLocalRequest(const char* method, const char* path, JsonVariant bod
     doc["device_id"] = deviceId;
     doc["mac_address"] = WiFi.macAddress();
     doc["firmware_version"] = "1.0.0";
+#if HAS_SCREEN
+    doc["has_screen"] = true;
+#else
+    doc["has_screen"] = false;
+#endif
     serializeJson(doc, response);
 
   } else if (strcmp(path, "/location") == 0 && strcmp(method, "POST") == 0) {
@@ -1965,14 +2029,8 @@ void loop() {
       lastScreenFetch = millis();
       getWeatherForecast(weatherSymbol, currentTemperature);
       interpretWeatherSymbol(weatherSymbol, currentTemperature);
-
-      Display::WeatherData screenData;
-      screenData.temperatureC = currentTemperature;
-      screenData.weatherCode = weatherSymbol;
-      screenData.condition = lastWeatherCondition;
-      screenData.wifiConnected = true;
-      screenData.lastUpdateTime = getCurrentISOTime().substring(11, 16);
-      Display::drawMainScreen(screenData);
+      Display::drawMainScreen(buildScreenData(true));
+      pushWeatherToPWA();
     }
   }
 #endif
@@ -1998,35 +2056,9 @@ void loop() {
         setLEDRGB(currentTemperature);
 
 #if HAS_SCREEN
-        {
-          Display::WeatherData screenData;
-          screenData.temperatureC = currentTemperature;
-          screenData.weatherCode = weatherSymbol;
-          screenData.condition = lastWeatherCondition;
-          screenData.wifiConnected = true;
-          screenData.lastUpdateTime = getCurrentISOTime().substring(11, 16);
-          Display::drawMainScreen(screenData);
-        }
+        Display::drawMainScreen(buildScreenData(true));
 #endif
-
-        // Push weather update to PWA via relay
-        if (wsConnected) {
-          DynamicJsonDocument pushDoc(512);
-          pushDoc["type"] = "push";
-          pushDoc["device_id"] = deviceId;
-          JsonObject pushData = pushDoc.createNestedObject("data");
-          pushData["condition"] = lastWeatherCondition;
-          pushData["temperature"] = lastTemperature;
-          pushData["symbol"] = weatherSymbol;
-          JsonObject pushLoc = pushData.createNestedObject("location");
-          pushLoc["latitude"] = latitude;
-          pushLoc["longitude"] = longitude;
-          pushData["timestamp"] = millis();
-          String pushMsg;
-          serializeJson(pushDoc, pushMsg);
-          wsClient.sendTXT(pushMsg);
-          Serial.println("[WS] Pushed weather update to PWA");
-        }
+        pushWeatherToPWA();
       } else {
         Serial.println("WiFi not connected, skipping weather fetch");
       }
@@ -2071,6 +2103,15 @@ void getWeatherForecast(int &code, int &temperature) {
   String apiUrl = String(weatherApiBase) + "?latitude=" +
                   String(latitude, 4) + "&longitude=" + String(normLon, 4) +
                   "&current=temperature_2m,weather_code";
+#if HAS_SCREEN
+  // Bedside screen needs more than the LED does: feels-like + humidity on
+  // "current", rain chance on "hourly", today's min/max/condition on "daily".
+  // timezone=auto aligns the hourly/daily arrays to the device's local day.
+  apiUrl += ",apparent_temperature,relative_humidity_2m";
+  apiUrl += "&hourly=precipitation_probability,precipitation";
+  apiUrl += "&daily=temperature_2m_max,temperature_2m_min,weather_code,precipitation_sum";
+  apiUrl += "&forecast_days=1&timezone=auto";
+#endif
 
   Serial.println("API URL: " + apiUrl);
 
@@ -2081,11 +2122,18 @@ void getWeatherForecast(int &code, int &temperature) {
     String payload = http.getString();
     Serial.println("Response: " + payload);
 
+#if HAS_SCREEN
+    DynamicJsonDocument doc(4096);  // hourly/daily arrays need more room than 512B
+#else
     StaticJsonDocument<512> doc;
+#endif
     DeserializationError error = deserializeJson(doc, payload);
 
     if (!error) {
       parseWeatherSymbol(doc, code, temperature);
+#if HAS_SCREEN
+      parseExtendedWeather(doc);
+#endif
       Serial.printf("Weather Code: %d, Temperature: %d°C\n", code, temperature);
     } else {
       Serial.printf("JSON deserialization error: %s\n", error.c_str());
@@ -2113,6 +2161,61 @@ void parseWeatherSymbol(JsonDocument &doc, int &code, int &temperature) {
 
   lastTemperature = temperature;
 }
+
+#if HAS_SCREEN
+// Pulls the bedside-screen-only fields out of the same response
+// parseWeatherSymbol() just read. Index into hourly[] by "next hour" rather
+// than [0] ("this hour") — approximate, since we don't correct for any
+// mismatch between Open-Meteo's timezone=auto and the ESP32's fixed
+// gmtOffset_sec, but close enough for a bedside glance.
+void parseExtendedWeather(JsonDocument &doc) {
+  JsonObject current = doc["current"];
+  if (!current.isNull()) {
+    extendedWeather.feelsLikeC = current["apparent_temperature"].as<float>();
+    extendedWeather.humidityPct = current["relative_humidity_2m"].as<int>();
+  }
+
+  JsonArray hourlyProb = doc["hourly"]["precipitation_probability"];
+  JsonArray hourlyPrecip = doc["hourly"]["precipitation"];
+  int hourIdx = (timeinfo.tm_hour + 1) % 24;
+  if (hourlyProb.size() > (size_t)hourIdx) {
+    extendedWeather.rainChance1hPct = hourlyProb[hourIdx].as<int>();
+  }
+  if (hourlyPrecip.size() > (size_t)hourIdx) {
+    extendedWeather.rainNext1hMm = hourlyPrecip[hourIdx].as<float>();
+  }
+
+  JsonObject daily = doc["daily"];
+  if (!daily.isNull()) {
+    extendedWeather.dayMinC = daily["temperature_2m_min"][0].as<float>();
+    extendedWeather.dayMaxC = daily["temperature_2m_max"][0].as<float>();
+    extendedWeather.dayWeatherCode = daily["weather_code"][0].as<int>();
+    extendedWeather.dayPrecipMm = daily["precipitation_sum"][0].as<float>();
+  }
+
+  extendedWeather.lastUpdateHHMM = getCurrentISOTime().substring(11, 16);
+}
+
+// Bundles the current + extended weather globals into the shape the
+// display driver wants. Single source of truth for both call sites below
+// (touch-triggered refresh and the screen's own 15-min timer).
+Display::WeatherData buildScreenData(bool wifiConnected) {
+  Display::WeatherData d;
+  d.temperatureC = currentTemperature;
+  d.weatherCode = weatherSymbol;
+  d.condition = lastWeatherCondition;
+  d.wifiConnected = wifiConnected;
+  d.feelsLikeC = extendedWeather.feelsLikeC;
+  d.humidityPct = extendedWeather.humidityPct;
+  d.rainChance1hPct = extendedWeather.rainChance1hPct;
+  d.rainNext1hMm = extendedWeather.rainNext1hMm;
+  d.dayMinC = extendedWeather.dayMinC;
+  d.dayMaxC = extendedWeather.dayMaxC;
+  d.dayWeatherCode = extendedWeather.dayWeatherCode;
+  d.lastUpdateTime = extendedWeather.lastUpdateHHMM;
+  return d;
+}
+#endif
 
 // ============================================================================
 // LED & BUZZER FUNCTIONS
@@ -2589,4 +2692,42 @@ void interpretWeatherSymbol(int code, int temperature) {
   ledWeatherEffect = weatherCondition;
   startWeatherMelody(weatherCondition);
   lastWeatherCondition = weatherCondition;
+}
+
+// Pushes the latest weather to the PWA over the relay WebSocket. Used by
+// both the touch-triggered refresh and (on screen builds) the screen's own
+// unattended 15-min timer, so the mirror page stays in sync either way.
+void pushWeatherToPWA() {
+  if (!wsConnected) return;
+
+#if HAS_SCREEN
+  DynamicJsonDocument pushDoc(768);
+#else
+  DynamicJsonDocument pushDoc(512);
+#endif
+  pushDoc["type"] = "push";
+  pushDoc["device_id"] = deviceId;
+  JsonObject pushData = pushDoc.createNestedObject("data");
+  pushData["condition"] = lastWeatherCondition;
+  pushData["temperature"] = lastTemperature;
+  pushData["symbol"] = weatherSymbol;
+  JsonObject pushLoc = pushData.createNestedObject("location");
+  pushLoc["latitude"] = latitude;
+  pushLoc["longitude"] = longitude;
+  pushData["timestamp"] = millis();
+#if HAS_SCREEN
+  JsonObject pushExtended = pushData.createNestedObject("extended");
+  pushExtended["feels_like"] = extendedWeather.feelsLikeC;
+  pushExtended["humidity"] = extendedWeather.humidityPct;
+  pushExtended["rain_chance_1h"] = extendedWeather.rainChance1hPct;
+  pushExtended["rain_next_1h_mm"] = extendedWeather.rainNext1hMm;
+  pushExtended["day_min"] = extendedWeather.dayMinC;
+  pushExtended["day_max"] = extendedWeather.dayMaxC;
+  pushExtended["day_weather_code"] = extendedWeather.dayWeatherCode;
+  pushExtended["day_precip_mm"] = extendedWeather.dayPrecipMm;
+#endif
+  String pushMsg;
+  serializeJson(pushDoc, pushMsg);
+  wsClient.sendTXT(pushMsg);
+  Serial.println("[WS] Pushed weather update to PWA");
 }

@@ -92,6 +92,7 @@ export const ValidationScreen = ({
         // Try HTTP validation (might fail due to mixed content blocking)
         let httpValidated = false;
         let endpoint = '';
+        let hasScreen: boolean | undefined;
 
         try {
           const validation = await validateLocalConnection(
@@ -105,6 +106,7 @@ export const ValidationScreen = ({
             console.log('[Validation] ✅ HTTP validation successful! Method:', validation.method);
             httpValidated = true;
             endpoint = validation.endpoint!;
+            hasScreen = validation.hasScreen;
           } else {
             console.warn('[Validation] ⚠️ HTTP validation failed, using BLE-confirmed IP');
             endpoint = deviceIp ? `http://${deviceIp}:${DEFAULT_PORT}` : `http://${deviceHostname}:${DEFAULT_PORT}`;
@@ -135,7 +137,11 @@ export const ValidationScreen = ({
           ip: deviceIp,
           port: DEFAULT_PORT,
           last_seen: Date.now(),
-          setup_complete: true
+          setup_complete: true,
+          // Only known if HTTP validation succeeded — BLE-only fallback leaves
+          // this undefined, and the dashboard falls back to detecting it from
+          // the /weather response's "extended" field instead.
+          has_screen: hasScreen
         };
 
         console.log('[Validation] Saving configuration:', config);

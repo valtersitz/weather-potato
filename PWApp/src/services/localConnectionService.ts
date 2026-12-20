@@ -6,6 +6,7 @@ interface ValidationResult {
   method?: 'mdns' | 'ip';
   endpoint?: string;
   error?: string;
+  hasScreen?: boolean;  // from /health's has_screen — which "personality" this potato is
 }
 
 /**
@@ -91,7 +92,8 @@ export const validateLocalConnection = async (
       return {
         success: true,
         method: 'mdns',
-        endpoint: mdnsEndpoint
+        endpoint: mdnsEndpoint,
+        hasScreen: data.has_screen === true
       };
     }
   } catch (error) {
@@ -116,7 +118,8 @@ export const validateLocalConnection = async (
       return {
         success: true,
         method: 'ip',
-        endpoint: ipEndpoint
+        endpoint: ipEndpoint,
+        hasScreen: data.has_screen === true
       };
     }
   } catch (error) {

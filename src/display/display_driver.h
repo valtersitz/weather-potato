@@ -15,6 +15,15 @@ struct WeatherData {
   String condition;       // e.g. "cloudy", matches interpretWeatherSymbol() output
   bool wifiConnected = false;
   String lastUpdateTime;  // HH:MM, already formatted by caller
+
+  // Extended fields (feels-like, humidity, rain chance, day forecast).
+  float feelsLikeC = 0;
+  int humidityPct = 0;
+  int rainChance1hPct = 0;
+  float rainNext1hMm = 0;
+  float dayMinC = 0;
+  float dayMaxC = 0;
+  int dayWeatherCode = -1;
 };
 
 // Initializes the panel + backlight. Call once from setup().

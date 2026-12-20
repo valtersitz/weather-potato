@@ -54,6 +54,7 @@ export interface PotatoConfig {
   ip?: string;
   port?: number;
   relay_url?: string;  // WebSocket relay URL for HTTPS PWA access
+  has_screen?: boolean; // Bedside TFT screen present on this potato (from /health's has_screen)
 }
 
 // Weather types

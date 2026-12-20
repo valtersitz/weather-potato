@@ -60,25 +60,24 @@ public:
 LGFX lcd;
 
 // Weather code -> short label. Mirrors interpretWeatherSymbol()'s condition
-// strings in main.cpp; kept separate so the screen can swap to i18n strings
-// later without touching the LED/buzzer logic.
+// strings in main.cpp (WMO codes via Open-Meteo) — kept as a separate table
+// so the screen can swap to i18n strings later without touching the
+// LED/buzzer logic.
 const char *conditionLabel(const String &condition) {
   if (condition == "clear_sky") return "Clear sky";
-  if (condition == "light_clouds") return "Light clouds";
+  if (condition == "light_clouds") return "Mainly clear";
   if (condition == "partly_cloudy") return "Partly cloudy";
-  if (condition == "cloudy") return "Cloudy";
-  if (condition == "rain") return "Rain";
-  if (condition == "rain_and_snow") return "Rain and snow";
+  if (condition == "cloudy") return "Overcast";
+  if (condition == "light_fog") return "Fog";
+  if (condition == "dense_fog") return "Dense fog";
+  if (condition == "drizzle") return "Drizzle";
+  if (condition == "freezing_rain") return "Freezing rain";
+  if (condition == "rain_light") return "Light rain";
+  if (condition == "heavy_rain") return "Heavy rain";
   if (condition == "snow") return "Snow";
   if (condition == "rain_shower") return "Rain shower";
   if (condition == "snow_shower") return "Snow shower";
-  if (condition == "sleet_shower") return "Sleet";
-  if (condition == "light_fog") return "Light fog";
-  if (condition == "dense_fog") return "Fog";
-  if (condition == "freezing_rain") return "Freezing rain";
   if (condition == "thunderstorm") return "Thunderstorm";
-  if (condition == "drizzle") return "Drizzle";
-  if (condition == "sandstorm") return "Sandstorm";
   return "--";
 }
 
@@ -106,20 +105,33 @@ void drawMainScreen(const WeatherData &data) {
   lcd.setTextColor(TFT_WHITE, TFT_BLACK);
   lcd.setFont(&fonts::Font7);  // 7-segment style, digits only
   lcd.setTextSize(1);
-  lcd.setCursor(20, 40);
+  lcd.setCursor(20, 20);
   lcd.printf("%.0f", data.temperatureC);
   lcd.setFont(&fonts::Font4);
   lcd.print("C");
 
-  // Condition label
+  // Condition label + feels-like
   lcd.setFont(&fonts::Font4);
-  lcd.setCursor(20, 140);
+  lcd.setCursor(20, 110);
   lcd.print(conditionLabel(data.condition));
 
-  // Last update / offline footer
   lcd.setFont(&fonts::Font2);
+  lcd.setCursor(20, 140);
+  lcd.printf("Feels like %.0fC", data.feelsLikeC);
+
+  // Rain chance next hour + humidity
+  lcd.setCursor(20, 170);
+  lcd.printf("Rain (1h): %d%%  Humidity: %d%%", data.rainChance1hPct, data.humidityPct);
+
+  // Today's forecast
+  lcd.setCursor(20, 200);
+  lcd.printf("Today: %.0fC / %.0fC, %s",
+              data.dayMinC, data.dayMaxC, conditionLabel(data.condition));
+
+  // Last update / offline footer
   lcd.setCursor(20, TFT_HEIGHT - 30);
   if (data.wifiConnected) {
+    lcd.setTextColor(TFT_WHITE, TFT_BLACK);
     lcd.printf("Updated %s", data.lastUpdateTime.c_str());
   } else {
     lcd.setTextColor(TFT_ORANGE, TFT_BLACK);
