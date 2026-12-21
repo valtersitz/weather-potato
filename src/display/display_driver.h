@@ -9,6 +9,8 @@
 
 namespace Display {
 
+enum class Lang { EN, FR };
+
 struct WeatherData {
   float temperatureC = 0;
   int weatherCode = -1;
@@ -21,6 +23,8 @@ struct WeatherData {
   int humidityPct = 0;
   int rainChance1hPct = 0;
   float rainNext1hMm = 0;
+  float rainNext15mMm = 0;
+  bool rainSoon = false;
   float dayMinC = 0;
   float dayMaxC = 0;
   int dayWeatherCode = -1;
@@ -33,9 +37,35 @@ void init();
 // data changes (and periodically, so the clock/offline state stay fresh).
 void drawMainScreen(const WeatherData &data);
 
-// 0-255. Will be replaced by the DIM/BRIGHT/OFF state machine later;
-// for now this is a direct passthrough used by init()'s default level.
+// Pre-onboarding state: shown instead of drawMainScreen() while the device
+// has no WiFi credentials yet and is waiting for BLE pairing. deviceId is
+// the same 8-char ID used as the BLE advertised name ("Potato-XXXXXXXX")
+// and shown in the PWA; setupUrl is a human-typeable fallback.
+void drawSetupScreen(const String &deviceId, const String &setupUrl);
+
+// 0-255 direct passthrough. Prefer updateBrightnessSchedule() for normal
+// operation — this is the low-level primitive it's built on.
 void setBrightness(uint8_t level);
+
+// Call once a minute (loop() does this from the touch-pin's debounced check,
+// see CAP_SENSOR_PIN in main.cpp — on screen builds that pin is the touch
+// controller's INT line, not a capacitive pad). Passes the current local
+// hour/minute (from main.cpp's NTP-synced timeinfo). Drives DIM (day,
+// outside the night window) / OFF (night) unless a touch happened within
+// the last ~60s (see notifyTouch()), in which case it stays BRIGHT.
+void updateBrightnessSchedule(int hour, int minute);
+
+// Call on every confirmed touch. Immediately brightens, and tells
+// updateBrightnessSchedule() to hold that brightness for ~60s even if the
+// night-mode window says it should be off — this is how "off at night,
+// wakes on touch" works on the diymore board (confirmed touch INT pin) and
+// the ILI9488 breadboard (touch pin not yet confirmed — ask before wiring).
+void notifyTouch();
+
+// FR strings are unaccented ASCII (no custom font loaded yet — see
+// NO_ACCENTED_FONT note in display_driver.cpp). Defaults to EN; main.cpp
+// sets this once from NVS at boot and again on each /language request.
+void setLanguage(Lang lang);
 
 }  // namespace Display
 

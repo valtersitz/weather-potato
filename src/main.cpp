@@ -101,8 +101,26 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 // Hardware pins
 #define LED_PIN 12
 #define NUM_LEDS 12
-#define CAP_SENSOR_PIN 15
 #define BUZZER_PIN 21
+
+// CAP_SENSOR_PIN doubles as "the one touch input" across all three board
+// personalities: the potato's capacitive pad (active HIGH, floating input)
+// on classic builds, or a screen's touch-controller INT line (active LOW,
+// needs a pull-up) on screen builds. SCREEN_DRIVER_AXS15231B's pin/polarity
+// is from the diymore board's own datasheet (TP_INT = GPIO3) — confirmed,
+// not guessed. The ILI9488 breadboard module is also touch-capable per its
+// listing, but its touch pinout is still unknown — it keeps the potato's
+// pin/polarity as a placeholder, gated off via NO_CAP_TOUCH until we have
+// real data for it, same as before.
+#if SCREEN_DRIVER_AXS15231B
+#define CAP_SENSOR_PIN 3
+#define CAP_SENSOR_ACTIVE_LOW 1
+#define CAP_SENSOR_PINMODE INPUT_PULLUP
+#else
+#define CAP_SENSOR_PIN 15
+#define CAP_SENSOR_ACTIVE_LOW 0
+#define CAP_SENSOR_PINMODE INPUT
+#endif
 #define BOOT_BTN_PIN 0   // GPIO0 — BOOT button, active LOW (all ESP32 dev boards)
 #define BUZZER_CHANNEL LEDC_CHANNEL_0
 #define BUZZER_TIMER LEDC_TIMER_0
@@ -184,6 +202,10 @@ struct ExtendedWeather {
   int humidityPct = 0;
   int rainChance1hPct = 0;
   float rainNext1hMm = 0;
+  float rainNext15mMm = 0;   // amount, not probability — Open-Meteo's free tier
+                             // only has rain *probability* at hourly resolution,
+                             // not 15-min (flagged as uncertain in the original spec too)
+  bool rainSoon = false;     // precip15m > 0.1mm OR rainChance1h > 50%
   float dayMinC = 0;
   float dayMaxC = 0;
   int dayWeatherCode = -1;
@@ -191,12 +213,23 @@ struct ExtendedWeather {
   String lastUpdateHHMM;
 };
 ExtendedWeather extendedWeather;
+
+// "en" or "fr" — screen-only setting (PWA's own UI language is separate,
+// stored client-side; this is what the physical display renders).
+String screenLanguage = "en";
 #endif
 
 // NTP
 const char* ntpServer = "pool.ntp.org";
-const long gmtOffset_sec = 3600;
-const int daylightOffset_sec = 3600;
+const long gmtOffset_sec = 3600;        // kept for any remaining callers; no longer used below
+const int daylightOffset_sec = 3600;    // (same)
+// Europe/Paris, DST-aware. The gmtOffset_sec/daylightOffset_sec pair above
+// was a fixed UTC+2 year-round, which is only correct in summer — silently
+// an hour wrong every winter. configTzTime() with a POSIX TZ string fixes
+// that for every build, not just the screen ones (bedside night-mode
+// scheduling and the screen clock need this to be right, but so does
+// anything else reading local time).
+const char* TZ_EUROPE_PARIS = "CET-1CEST,M3.5.0,M10.5.0/3";
 
 // LED animation state
 bool animationActive = false;
@@ -1381,6 +1414,8 @@ String processLocalRequest(const char* method, const char* path, JsonVariant bod
     extended["humidity"] = extendedWeather.humidityPct;
     extended["rain_chance_1h"] = extendedWeather.rainChance1hPct;
     extended["rain_next_1h_mm"] = extendedWeather.rainNext1hMm;
+    extended["rain_next_15m_mm"] = extendedWeather.rainNext15mMm;
+    extended["rain_soon"] = extendedWeather.rainSoon;
     extended["day_min"] = extendedWeather.dayMinC;
     extended["day_max"] = extendedWeather.dayMaxC;
     extended["day_weather_code"] = extendedWeather.dayWeatherCode;
@@ -1420,6 +1455,32 @@ String processLocalRequest(const char* method, const char* path, JsonVariant bod
       doc["longitude"] = longitude;
       serializeJson(doc, response);
     }
+
+#if HAS_SCREEN
+  } else if (strcmp(path, "/language") == 0 && strcmp(method, "GET") == 0) {
+    StaticJsonDocument<128> doc;
+    doc["language"] = screenLanguage;
+    serializeJson(doc, response);
+
+  } else if (strcmp(path, "/language") == 0 && strcmp(method, "POST") == 0) {
+    // So the PWA's own language toggle can keep the physical screen in sync
+    // (see WeatherDashboard.tsx's setLanguage handler).
+    if (!body.isNull() && !body["language"].isNull()) {
+      String lang = body["language"].as<String>();
+      if (lang == "fr" || lang == "en") {
+        screenLanguage = lang;
+        prefs.begin("potato", false);
+        prefs.putString("lang", screenLanguage);
+        prefs.end();
+        Display::setLanguage(screenLanguage == "fr" ? Display::Lang::FR : Display::Lang::EN);
+        Serial.println("[Screen] Language set to " + screenLanguage);
+      }
+    }
+    StaticJsonDocument<128> doc;
+    doc["success"] = true;
+    doc["language"] = screenLanguage;
+    serializeJson(doc, response);
+#endif
 
   } else if (strcmp(path, "/test") == 0 && strcmp(method, "POST") == 0) {
     // Trigger a test animation + melody for a given condition/temperature
@@ -1462,16 +1523,14 @@ void handleWebSocketMessage(const char* payload) {
 
   // ── Remote OTA triggered from relay ──────────────────────────────────────
   if (strcmp(type, "ota_request") == 0) {
-    // TODO: uncomment token check before production deployment
-    // String token = doc["token"].as<String>();
-    // if (token != otaToken) {
-    //   Serial.println("[OTA] ❌ Rejected — wrong token");
-    //   sendOTAStatus("error", 0, "Invalid OTA token");
-    //   return;
-    // }
-    // Serial.println("[OTA] ✅ Token OK — starting: " + url);
+    String token = doc["token"].as<String>();
+    if (token != otaToken) {
+      Serial.println("[OTA] ❌ Rejected — wrong token");
+      sendOTAStatus("error", 0, "Invalid OTA token");
+      return;
+    }
     String url = doc["url"].as<String>();
-    Serial.println("[OTA] Queuing OTA: " + url);
+    Serial.println("[OTA] ✅ Token OK — queuing: " + url);
     otaUrlQueue = url;
     otaPending  = true;
     return;
@@ -1562,6 +1621,9 @@ void loadCredentials() {
   longitude    = prefs.getFloat ("lon",       2.3833f);
   geoLocation  = prefs.getString("city",      "");
   otaToken     = prefs.getString("ota_token", "");
+#if HAS_SCREEN
+  screenLanguage = prefs.getString("lang", "en");
+#endif
   prefs.end();
 
   // Generate OTA token on very first boot (hardware RNG, stored permanently)
@@ -1646,7 +1708,7 @@ void setup() {
 
   // Setup hardware
 #if !NO_CAP_TOUCH
-  pinMode(CAP_SENSOR_PIN, INPUT);
+  pinMode(CAP_SENSOR_PIN, CAP_SENSOR_PINMODE);
 #endif
   pinMode(BOOT_BTN_PIN, INPUT_PULLUP);  // GPIO0 BOOT button — active LOW
 
@@ -1699,6 +1761,9 @@ void setup() {
 
   // Load saved credentials from NVS (replaces empty globals set above)
   loadCredentials();
+#if HAS_SCREEN
+  Display::setLanguage(screenLanguage == "fr" ? Display::Lang::FR : Display::Lang::EN);
+#endif
 
   // Try to connect with existing credentials (if any)
   WiFi.mode(WIFI_STA);
@@ -1746,7 +1811,7 @@ void setup() {
       server.begin();
       Serial.println("HTTP server started on port 8080");
 
-      configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+      configTzTime(TZ_EUROPE_PARIS, ntpServer);
 
       // Wait for NTP sync before SSL (cert validation needs correct time)
       Serial.print("[WS] Waiting for NTP sync");
@@ -1775,6 +1840,9 @@ void setup() {
 
   // No WiFi connection - Start BLE for onboarding
   Serial.println("No WiFi connection. Starting BLE for onboarding...");
+#if HAS_SCREEN
+  Display::drawSetupScreen(deviceId, "weather-potato-vercel-127v.vercel.app");
+#endif
   setupBLE();
 
   // Also start AP mode as backup
@@ -1946,7 +2014,7 @@ void loop() {
 
       // Configure NTP for time sync (must happen before SSL connections)
       Serial.println("[DEBUG] Configuring NTP...");
-      configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+      configTzTime(TZ_EUROPE_PARIS, ntpServer);
       // Wait for NTP sync (SSL cert validation needs correct time)
       Serial.print("[DEBUG] Waiting for NTP sync");
       time_t now = 0;
@@ -2001,7 +2069,7 @@ void loop() {
 
   // Sync time if needed (only when connected to WiFi as client)
   if (WiFi.status() == WL_CONNECTED && !getLocalTime(&timeinfo)) {
-    configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+    configTzTime(TZ_EUROPE_PARIS, ntpServer);
     delay(1000);
   }
 
@@ -2051,52 +2119,88 @@ void loop() {
   // which only animates on press). 15 min, aligned to boot rather than
   // wall-clock quarter hours for this first pass.
   {
+    bool wifiUp = (WiFi.status() == WL_CONNECTED);
+
     static unsigned long lastScreenFetch = 0;
     const unsigned long screenRefreshMs = 15UL * 60UL * 1000UL;
-    if (WiFi.status() == WL_CONNECTED &&
+    if (wifiUp &&
         (lastScreenFetch == 0 || millis() - lastScreenFetch >= screenRefreshMs)) {
       lastScreenFetch = millis();
       getWeatherForecast(weatherSymbol, currentTemperature);
       interpretWeatherSymbol(weatherSymbol, currentTemperature);
-      Display::drawMainScreen(buildScreenData(true));
       pushWeatherToPWA();
+    }
+
+    // Redraw on its own shorter cadence, independent of whether a fetch
+    // just happened — otherwise the screen looks frozen/stuck when WiFi
+    // drops instead of showing the last-known data + offline banner.
+    static unsigned long lastScreenDraw = 0;
+    const unsigned long screenDrawMs = 30UL * 1000UL;
+    if (lastScreenDraw == 0 || millis() - lastScreenDraw >= screenDrawMs) {
+      lastScreenDraw = millis();
+      Display::drawMainScreen(buildScreenData(wifiUp));
+    }
+
+    // Night-mode/brightness schedule: checked once a minute, as requested —
+    // a touch (see notifyTouch() in the touch block below) overrides this
+    // for ~60s regardless of what this check would otherwise set.
+    static unsigned long lastBrightnessCheck = 0;
+    const unsigned long brightnessCheckMs = 60UL * 1000UL;
+    if (lastBrightnessCheck == 0 || millis() - lastBrightnessCheck >= brightnessCheckMs) {
+      lastBrightnessCheck = millis();
+      Display::updateBrightnessSchedule(timeinfo.tm_hour, timeinfo.tm_min);
     }
   }
 #endif
 
 #if !NO_CAP_TOUCH
-  // Handle capacitive touch for weather display
-  // Debounce: signal must stay HIGH for 50 ms before triggering.
+  // Handles both the potato's capacitive pad AND a screen's touch-controller
+  // INT line (see CAP_SENSOR_PIN/CAP_SENSOR_ACTIVE_LOW above) — same
+  // debounce, different action taken on a confirmed touch.
+  // Debounce: signal must be active for 50 ms before triggering.
   // After trigger, 10 s cooldown to prevent repeated firing.
   static unsigned long lastTouchTime  = 0;
-  static unsigned long touchHighStart = 0;
+  static unsigned long touchActiveStart = 0;
   unsigned long currentTime = millis();
 
-  if (digitalRead(CAP_SENSOR_PIN) == HIGH) {
-    if (touchHighStart == 0) touchHighStart = currentTime;
+  bool touchPinActive = CAP_SENSOR_ACTIVE_LOW
+      ? (digitalRead(CAP_SENSOR_PIN) == LOW)
+      : (digitalRead(CAP_SENSOR_PIN) == HIGH);
+
+  if (touchPinActive) {
+    if (touchActiveStart == 0) touchActiveStart = currentTime;
     if (!animationActive &&
         (currentTime - lastTouchTime  > 10000) &&
-        (currentTime - touchHighStart >= 50)) {
-      Serial.println("Capacitive touch detected!");
-      touchHighStart = 0;
+        (currentTime - touchActiveStart >= 50)) {
+      touchActiveStart = 0;
 
+#if HAS_SCREEN
+      Serial.println("[Touch] Screen touched — waking/brightening + refreshing");
+      Display::notifyTouch();
       if (WiFi.status() == WL_CONNECTED) {
         getWeatherForecast(weatherSymbol, currentTemperature);
         interpretWeatherSymbol(weatherSymbol, currentTemperature);
-        setLEDRGB(currentTemperature);
-
-#if HAS_SCREEN
         Display::drawMainScreen(buildScreenData(true));
-#endif
         pushWeatherToPWA();
       } else {
         Serial.println("WiFi not connected, skipping weather fetch");
       }
+#else
+      Serial.println("Capacitive touch detected!");
+      if (WiFi.status() == WL_CONNECTED) {
+        getWeatherForecast(weatherSymbol, currentTemperature);
+        interpretWeatherSymbol(weatherSymbol, currentTemperature);
+        setLEDRGB(currentTemperature);
+        pushWeatherToPWA();
+      } else {
+        Serial.println("WiFi not connected, skipping weather fetch");
+      }
+#endif
 
       lastTouchTime = currentTime;
     }
   } else {
-    touchHighStart = 0; // reset if signal drops below threshold
+    touchActiveStart = 0; // reset if signal drops below threshold
   }
 #endif  // !NO_CAP_TOUCH
 
@@ -2140,6 +2244,7 @@ void getWeatherForecast(int &code, int &temperature) {
   // timezone=auto aligns the hourly/daily arrays to the device's local day.
   apiUrl += ",apparent_temperature,relative_humidity_2m";
   apiUrl += "&hourly=precipitation_probability,precipitation";
+  apiUrl += "&minutely_15=precipitation";
   apiUrl += "&daily=temperature_2m_max,temperature_2m_min,weather_code,precipitation_sum";
   apiUrl += "&forecast_days=1&timezone=auto";
 #endif
@@ -2154,7 +2259,7 @@ void getWeatherForecast(int &code, int &temperature) {
     Serial.println("Response: " + payload);
 
 #if HAS_SCREEN
-    DynamicJsonDocument doc(4096);  // hourly/daily arrays need more room than 512B
+    DynamicJsonDocument doc(8192);  // hourly/daily/minutely_15 arrays need more room than 512B
 #else
     StaticJsonDocument<512> doc;
 #endif
@@ -2216,6 +2321,19 @@ void parseExtendedWeather(JsonDocument &doc) {
     extendedWeather.rainNext1hMm = hourlyPrecip[hourIdx].as<float>();
   }
 
+  // minutely_15 isn't day-start-aligned the way hourly/daily are (Open-Meteo
+  // starts it from the current moment, not local midnight) — UNVERIFIED
+  // against a real response, so index [0] is treated as "right now / next
+  // 15 min" rather than computed from tm_hour/tm_min. If this reads wrong
+  // once visible on-screen, this is the first place to check.
+  JsonArray quarterHourlyPrecip = doc["minutely_15"]["precipitation"];
+  if (quarterHourlyPrecip.size() > 0) {
+    extendedWeather.rainNext15mMm = quarterHourlyPrecip[0].as<float>();
+  }
+
+  extendedWeather.rainSoon =
+      (extendedWeather.rainNext15mMm > 0.1f) || (extendedWeather.rainChance1hPct > 50);
+
   JsonObject daily = doc["daily"];
   if (!daily.isNull()) {
     extendedWeather.dayMinC = daily["temperature_2m_min"][0].as<float>();
@@ -2242,6 +2360,8 @@ Display::WeatherData buildScreenData(bool wifiConnected) {
   d.humidityPct = extendedWeather.humidityPct;
   d.rainChance1hPct = extendedWeather.rainChance1hPct;
   d.rainNext1hMm = extendedWeather.rainNext1hMm;
+  d.rainNext15mMm = extendedWeather.rainNext15mMm;
+  d.rainSoon = extendedWeather.rainSoon;
   d.dayMinC = extendedWeather.dayMinC;
   d.dayMaxC = extendedWeather.dayMaxC;
   d.dayWeatherCode = extendedWeather.dayWeatherCode;
@@ -2763,6 +2883,8 @@ void pushWeatherToPWA() {
   pushExtended["humidity"] = extendedWeather.humidityPct;
   pushExtended["rain_chance_1h"] = extendedWeather.rainChance1hPct;
   pushExtended["rain_next_1h_mm"] = extendedWeather.rainNext1hMm;
+  pushExtended["rain_next_15m_mm"] = extendedWeather.rainNext15mMm;
+  pushExtended["rain_soon"] = extendedWeather.rainSoon;
   pushExtended["day_min"] = extendedWeather.dayMinC;
   pushExtended["day_max"] = extendedWeather.dayMaxC;
   pushExtended["day_weather_code"] = extendedWeather.dayWeatherCode;

@@ -304,7 +304,13 @@ export const WeatherDashboard = () => {
                 {(['en', 'fr'] as Language[]).map(lang => (
                   <button
                     key={lang}
-                    onClick={() => setLanguage(lang)}
+                    onClick={() => {
+                      setLanguage(lang);
+                      // Best-effort: only screen-equipped potatoes have this
+                      // endpoint: !HAS_SCREEN builds compile it out entirely,
+                      // so a plain potato just 404s here — fine, ignored.
+                      connectionService.request('POST', '/language', { language: lang }).catch(() => {});
+                    }}
                     className={`flex-1 py-2 rounded-lg text-sm font-medium transition-colors ${
                       language === lang
                         ? 'bg-primary text-white'

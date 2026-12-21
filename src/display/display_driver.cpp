@@ -4,10 +4,12 @@
 
 #if SCREEN_DRIVER_AXS15231B
 #include <Arduino_GFX_Library.h>
+#include "driver/ledc.h"  // real PWM backlight dimming — see setBrightness() below
 #else
 #include <LovyanGFX.hpp>
 #endif
 #include "display_config.h"
+#include "icons.h"
 
 namespace {
 
@@ -89,27 +91,100 @@ public:
 LGFX lcd;
 #endif
 
-// Weather code -> short label. Mirrors interpretWeatherSymbol()'s condition
+// ----------------------------------------------------------------------------
+// i18n — screen text only. FR strings are unaccented ASCII substitutes
+// (e.g. "Ressenti" has no accent and is fine; "Humidité" becomes "Humidite")
+// since no UTF-8/Latin-1 font is loaded yet — both libraries' default font
+// is the classic 7-bit ASCII GFX font. A real accented font is follow-up
+// work, not this pass.
+// ----------------------------------------------------------------------------
+
+Display::Lang currentLang = Display::Lang::EN;
+
+struct ScreenStrings {
+  const char *feelsLike;
+  const char *humidity;
+  const char *rain1h;
+  const char *today;
+  const char *updated;
+  const char *offline;
+  const char *setupTitle;
+  const char *setupBody;
+  const char *setupDevice;
+  const char *setupUrl;
+};
+
+const ScreenStrings STRINGS_EN = {
+    "Feels like", "Humidity", "Rain 1h", "Today",
+    "Updated", "Offline - last known data",
+    "Needs WiFi setup", "Open the Weather Potato app and pair via Bluetooth",
+    "Device:", "Or go to:"};
+
+const ScreenStrings STRINGS_FR = {
+    "Ressenti", "Humidite", "Pluie 1h", "Aujourd'hui",
+    "Mise a jour", "Hors ligne - dernieres donnees",
+    "Configuration WiFi requise", "Ouvrez l'appli Weather Potato et jumelez en Bluetooth",
+    "Appareil :", "Ou allez sur :"};
+
+const ScreenStrings &S() {
+  return currentLang == Display::Lang::FR ? STRINGS_FR : STRINGS_EN;
+}
+
+// Weather code -> label + icon. Mirrors interpretWeatherSymbol()'s condition
 // strings in main.cpp (WMO codes via Open-Meteo) — kept as a separate table
-// so the screen can swap to i18n strings later without touching the
+// so the screen can carry its own i18n/icon mapping without touching the
 // LED/buzzer logic.
 const char *conditionLabel(const String &condition) {
-  if (condition == "clear_sky") return "Clear sky";
-  if (condition == "light_clouds") return "Mainly clear";
-  if (condition == "partly_cloudy") return "Partly cloudy";
-  if (condition == "cloudy") return "Overcast";
-  if (condition == "light_fog") return "Fog";
-  if (condition == "dense_fog") return "Dense fog";
-  if (condition == "drizzle") return "Drizzle";
-  if (condition == "freezing_rain") return "Freezing rain";
-  if (condition == "rain_light") return "Light rain";
-  if (condition == "heavy_rain") return "Heavy rain";
-  if (condition == "snow") return "Snow";
-  if (condition == "rain_shower") return "Rain shower";
-  if (condition == "snow_shower") return "Snow shower";
-  if (condition == "thunderstorm") return "Thunderstorm";
+  bool fr = currentLang == Display::Lang::FR;
+  if (condition == "clear_sky") return fr ? "Ciel degage" : "Clear sky";
+  if (condition == "light_clouds") return fr ? "Plutot degage" : "Mainly clear";
+  if (condition == "partly_cloudy") return fr ? "Eclaircies" : "Partly cloudy";
+  if (condition == "cloudy") return fr ? "Couvert" : "Overcast";
+  if (condition == "light_fog") return fr ? "Brouillard" : "Fog";
+  if (condition == "dense_fog") return fr ? "Brouillard dense" : "Dense fog";
+  if (condition == "drizzle") return fr ? "Bruine" : "Drizzle";
+  if (condition == "freezing_rain") return fr ? "Pluie verglacante" : "Freezing rain";
+  if (condition == "rain_light") return fr ? "Pluie faible" : "Light rain";
+  if (condition == "heavy_rain") return fr ? "Pluie forte" : "Heavy rain";
+  if (condition == "snow") return fr ? "Neige" : "Snow";
+  if (condition == "rain_shower") return fr ? "Averses" : "Rain shower";
+  if (condition == "snow_shower") return fr ? "Averses de neige" : "Snow shower";
+  if (condition == "thunderstorm") return fr ? "Orage" : "Thunderstorm";
   return "--";
 }
+
+const uint8_t *iconFor(const String &condition) {
+  if (condition == "clear_sky") return ICON_SUN;
+  if (condition == "light_clouds" || condition == "partly_cloudy" || condition == "cloudy") return ICON_CLOUD;
+  if (condition == "light_fog" || condition == "dense_fog") return ICON_FOG;
+  if (condition == "drizzle" || condition == "rain_light" || condition == "rain_shower" ||
+      condition == "heavy_rain" || condition == "freezing_rain") return ICON_RAIN;
+  if (condition == "snow" || condition == "snow_shower") return ICON_SNOW;
+  if (condition == "thunderstorm") return ICON_THUNDER;
+  return ICON_CLOUD;
+}
+
+// ----------------------------------------------------------------------------
+// Brightness / night-mode state machine
+// ----------------------------------------------------------------------------
+
+const uint8_t DIM_LEVEL = 80;     // ~31%
+const uint8_t BRIGHT_LEVEL = 255;
+
+#if SCREEN_DRIVER_AXS15231B
+// Backlight PWM, separate channel/timer from main.cpp's buzzer (channel 0 /
+// timer 0) so they can't collide if both ever ran — though NO_LED_BUZZER
+// means the buzzer never initializes its channel on this board anyway.
+const ledc_channel_t BL_CHANNEL = LEDC_CHANNEL_1;
+const ledc_timer_t BL_TIMER = LEDC_TIMER_1;
+const ledc_mode_t BL_MODE = LEDC_LOW_SPEED_MODE;
+#endif
+
+const int NIGHT_START_MIN = 21 * 60;  // 21:00
+const int DAY_START_MIN = 8 * 60;     // 08:00
+const unsigned long TOUCH_HOLD_MS = 60000;  // how long a touch keeps it awake/bright
+
+unsigned long lastTouchMillis = 0;
 
 }  // namespace
 
@@ -118,21 +193,36 @@ namespace Display {
 void init() {
 #if SCREEN_DRIVER_AXS15231B
   lcd->begin();
-  // Backlight: plain digital on for now (always full brightness). The
-  // DIM/BRIGHT/OFF state machine is deferred work for both drivers — see
-  // setBrightness() below — so there's no PWM dimming to wire up yet here.
-  pinMode(TFT_PIN_BL, OUTPUT);
-  digitalWrite(TFT_PIN_BL, HIGH);
+
+  ledc_timer_config_t blTimer = {
+    .speed_mode = BL_MODE,
+    .duty_resolution = LEDC_TIMER_8_BIT,  // 0-255, matches DIM_LEVEL/BRIGHT_LEVEL
+    .timer_num = BL_TIMER,
+    .freq_hz = 5000,
+    .clk_cfg = LEDC_AUTO_CLK
+  };
+  ESP_ERROR_CHECK(ledc_timer_config(&blTimer));
+
+  ledc_channel_config_t blChannel = {
+    .gpio_num = TFT_PIN_BL,
+    .speed_mode = BL_MODE,
+    .channel = BL_CHANNEL,
+    .intr_type = LEDC_INTR_DISABLE,
+    .timer_sel = BL_TIMER,
+    .duty = BRIGHT_LEVEL,  // full brightness until the first schedule check
+    .hpoint = 0
+  };
+  ESP_ERROR_CHECK(ledc_channel_config(&blChannel));
 #else
   lcd.init();
   lcd.setColorDepth(16);
-  setBrightness(80);  // placeholder DIM level until the brightness state machine lands
+  setBrightness(DIM_LEVEL);
 #endif
   // UNVERIFIED: rotation value is chosen so each panel's native W/H swaps to
-  // the 480x320 landscape canvas drawMainScreen() draws into, but neither
-  // driver has been visually confirmed yet (only compiled). If the image is
-  // upside-down, mirrored, or cropped once the panel is actually powered,
-  // try 0/2/3 here before suspecting anything else.
+  // the 480x320 landscape canvas drawMainScreen() draws into. Confirmed
+  // correct on the diymore/AXS15231B board (photo showed upright, correctly
+  // oriented text); the ILI9488 breadboard path hasn't been visually
+  // confirmed yet — if upside-down/mirrored there, try 0/2/3.
 #if SCREEN_DRIVER_AXS15231B
   lcd->setRotation(1);
   lcd->fillScreen(RGB565_BLACK);
@@ -143,47 +233,129 @@ void init() {
 #endif
 }
 
+void setLanguage(Lang lang) {
+  currentLang = lang;
+}
+
 void setBrightness(uint8_t level) {
 #if SCREEN_DRIVER_AXS15231B
-  // TODO: no PWM dimming wired up yet for this driver (see init() above) —
-  // backlight is always full brightness regardless of `level`.
-  (void)level;
+  ledc_set_duty(BL_MODE, BL_CHANNEL, level);
+  ledc_update_duty(BL_MODE, BL_CHANNEL);
 #else
   lcd.setBrightness(level);
 #endif
 }
 
+void notifyTouch() {
+  lastTouchMillis = millis();
+  setBrightness(BRIGHT_LEVEL);
+}
+
+void updateBrightnessSchedule(int hour, int minute) {
+  // Recently touched (within the last minute-ish) — stay awake/bright
+  // regardless of day or night, and don't re-evaluate below yet. Since this
+  // is only called ~once a minute, skipping here means a touch stays lit
+  // for roughly one more check cycle after TOUCH_HOLD_MS technically
+  // elapses — close enough for a bedside glance, not worth tightening.
+  if (millis() - lastTouchMillis < TOUCH_HOLD_MS) return;
+
+  int nowMin = hour * 60 + minute;
+  bool isNight = (nowMin >= NIGHT_START_MIN) || (nowMin < DAY_START_MIN);
+  setBrightness(isNight ? 0 : DIM_LEVEL);
+}
+
+void drawSetupScreen(const String &deviceId, const String &setupUrl) {
+  const ScreenStrings &s = S();
+
+#if SCREEN_DRIVER_AXS15231B
+  lcd->fillScreen(RGB565_BLACK);
+  lcd->drawBitmap(TFT_WIDTH / 2 - ICON_W / 2, 20, ICON_POTATO, ICON_W, ICON_H, RGB565_WHITE);
+  lcd->setTextColor(RGB565_WHITE);
+  lcd->setTextSize(3);
+  lcd->setCursor(20, 70);
+  lcd->print(s.setupTitle);
+  lcd->setTextSize(2);
+  lcd->setCursor(20, 110);
+  lcd->print(s.setupBody);
+  lcd->setCursor(20, 150);
+  lcd->printf("%s Potato-%s", s.setupDevice, deviceId.c_str());
+  lcd->setCursor(20, 180);
+  lcd->printf("%s %s", s.setupUrl, setupUrl.c_str());
+  lcd->flush();
+#else
+  lcd.startWrite();
+  lcd.fillScreen(TFT_BLACK);
+  lcd.drawBitmap(TFT_WIDTH / 2 - ICON_W / 2, 20, ICON_POTATO, ICON_W, ICON_H, TFT_WHITE);
+  lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+  lcd.setTextSize(3);
+  lcd.setCursor(20, 70);
+  lcd.print(s.setupTitle);
+  lcd.setTextSize(2);
+  lcd.setCursor(20, 110);
+  lcd.print(s.setupBody);
+  lcd.setCursor(20, 150);
+  lcd.printf("%s Potato-%s", s.setupDevice, deviceId.c_str());
+  lcd.setCursor(20, 180);
+  lcd.printf("%s %s", s.setupUrl, setupUrl.c_str());
+  lcd.endWrite();
+#endif
+}
+
 void drawMainScreen(const WeatherData &data) {
+  const ScreenStrings &s = S();
+  const uint8_t *icon = iconFor(data.condition);
+
+  // One field per line — the combined "X  Y" pairs overflowed the 480px
+  // width at textSize(3) and wrapped mid-word. Dropped the 15-min row
+  // entirely (amount-only data, not the probability the layout implied).
+  const int ROW_CONDITION = 100;
+  const int ROW_FEELS     = 135;
+  const int ROW_HUMIDITY  = 170;
+  const int ROW_RAIN1H    = 205;
+  const int ROW_TODAY     = 240;
+  const int ROW_FOOTER    = 285;
+
 #if SCREEN_DRIVER_AXS15231B
   lcd->fillScreen(RGB565_BLACK);
 
+  // Big temperature, top-left (left as-is per explicit feedback: "temperature is ok size")
   lcd->setTextColor(RGB565_WHITE);
   lcd->setTextSize(6);
   lcd->setCursor(20, 20);
-  lcd->printf("%.0fC", data.temperatureC);
+  lcd->printf("%.0f\xF8" "C", data.temperatureC);
 
-  lcd->setTextSize(2);
-  lcd->setCursor(20, 110);
+  // Weather icon, top-right
+  lcd->drawBitmap(TFT_WIDTH - ICON_W - 15, 15, icon, ICON_W, ICON_H, RGB565_WHITE);
+
+  lcd->setTextSize(3);
+  lcd->setCursor(20, ROW_CONDITION);
   lcd->print(conditionLabel(data.condition));
 
-  lcd->setTextSize(1);
-  lcd->setCursor(20, 140);
-  lcd->printf("Feels like %.0fC", data.feelsLikeC);
+  lcd->setCursor(20, ROW_FEELS);
+  lcd->printf("%s %.0f\xF8" "C", s.feelsLike, data.feelsLikeC);
 
-  lcd->setCursor(20, 170);
-  lcd->printf("Rain (1h): %d%%  Humidity: %d%%", data.rainChance1hPct, data.humidityPct);
+  lcd->setCursor(20, ROW_HUMIDITY);
+  lcd->printf("%s %d%%", s.humidity, data.humidityPct);
 
-  lcd->setCursor(20, 200);
-  lcd->printf("Today: %.0fC / %.0fC, %s",
-               data.dayMinC, data.dayMaxC, conditionLabel(data.condition));
+  lcd->setTextColor(data.rainSoon ? RGB565_ORANGE : RGB565_WHITE);
+  lcd->setCursor(20, ROW_RAIN1H);
+  lcd->printf("%s %d%%", s.rain1h, data.rainChance1hPct);
+  lcd->setTextColor(RGB565_WHITE);
 
-  lcd->setCursor(20, TFT_HEIGHT - 30);
+  lcd->setCursor(20, ROW_TODAY);
+  lcd->printf("%s %.0f\xF8" "C/%.0f\xF8" "C", s.today, data.dayMinC, data.dayMaxC);
+
+  // Small potato mascot, bottom-right — purely decorative branding
+  lcd->drawBitmap(TFT_WIDTH - ICON_W - 15, TFT_HEIGHT - ICON_H - 15, ICON_POTATO, ICON_W, ICON_H, RGB565_WHITE);
+
+  lcd->setTextSize(1);  // footer is secondary info, much smaller than the rest
+  lcd->setCursor(20, ROW_FOOTER);
   if (data.wifiConnected) {
     lcd->setTextColor(RGB565_WHITE);
-    lcd->printf("Updated %s", data.lastUpdateTime.c_str());
+    lcd->printf("%s %s", s.updated, data.lastUpdateTime.c_str());
   } else {
     lcd->setTextColor(RGB565_ORANGE);
-    lcd->print("Offline - showing last known data");
+    lcd->print(s.offline);
   }
 
   lcd->flush();  // canvas is just a RAM buffer until this pushes it over QSPI
@@ -192,41 +364,50 @@ void drawMainScreen(const WeatherData &data) {
   lcd.startWrite();
   lcd.fillScreen(TFT_BLACK);
 
-  // Big temperature, top-left
   lcd.setTextColor(TFT_WHITE, TFT_BLACK);
-  lcd.setFont(&fonts::Font7);  // 7-segment style, digits only
+  lcd.setFont(&fonts::Font7);  // 7-segment style, digits only — unchanged, "ok size"
   lcd.setTextSize(1);
   lcd.setCursor(20, 20);
   lcd.printf("%.0f", data.temperatureC);
   lcd.setFont(&fonts::Font4);
-  lcd.print("C");
+  // Degree symbol via byte 0xF8, same trick as the smaller rows below — but
+  // UNVERIFIED here specifically: confirmed present in both libraries'
+  // *default* font, not checked in Font4 (a different, non-default LovyanGFX
+  // font). If this prints a wrong/missing glyph instead of a degree ring,
+  // that's why — first thing to check on this board's next photo.
+  lcd.print("\xF8" "C");
 
-  // Condition label + feels-like
-  lcd.setFont(&fonts::Font4);
-  lcd.setCursor(20, 110);
+  lcd.drawBitmap(TFT_WIDTH - ICON_W - 15, 15, icon, ICON_W, ICON_H, TFT_WHITE);
+
+  lcd.setFont(nullptr);  // back to default GFX font for setTextSize-based scaling below
+  lcd.setTextSize(3);
+  lcd.setCursor(20, ROW_CONDITION);
   lcd.print(conditionLabel(data.condition));
 
-  lcd.setFont(&fonts::Font2);
-  lcd.setCursor(20, 140);
-  lcd.printf("Feels like %.0fC", data.feelsLikeC);
+  lcd.setCursor(20, ROW_FEELS);
+  lcd.printf("%s %.0f\xF8" "C", s.feelsLike, data.feelsLikeC);
 
-  // Rain chance next hour + humidity
-  lcd.setCursor(20, 170);
-  lcd.printf("Rain (1h): %d%%  Humidity: %d%%", data.rainChance1hPct, data.humidityPct);
+  lcd.setCursor(20, ROW_HUMIDITY);
+  lcd.printf("%s %d%%", s.humidity, data.humidityPct);
 
-  // Today's forecast
-  lcd.setCursor(20, 200);
-  lcd.printf("Today: %.0fC / %.0fC, %s",
-              data.dayMinC, data.dayMaxC, conditionLabel(data.condition));
+  lcd.setTextColor(data.rainSoon ? TFT_ORANGE : TFT_WHITE, TFT_BLACK);
+  lcd.setCursor(20, ROW_RAIN1H);
+  lcd.printf("%s %d%%", s.rain1h, data.rainChance1hPct);
+  lcd.setTextColor(TFT_WHITE, TFT_BLACK);
 
-  // Last update / offline footer
-  lcd.setCursor(20, TFT_HEIGHT - 30);
+  lcd.setCursor(20, ROW_TODAY);
+  lcd.printf("%s %.0f\xF8" "C/%.0f\xF8" "C", s.today, data.dayMinC, data.dayMaxC);
+
+  lcd.drawBitmap(TFT_WIDTH - ICON_W - 15, TFT_HEIGHT - ICON_H - 15, ICON_POTATO, ICON_W, ICON_H, TFT_WHITE);
+
+  lcd.setTextSize(1);  // footer is secondary info, much smaller than the rest
+  lcd.setCursor(20, ROW_FOOTER);
   if (data.wifiConnected) {
     lcd.setTextColor(TFT_WHITE, TFT_BLACK);
-    lcd.printf("Updated %s", data.lastUpdateTime.c_str());
+    lcd.printf("%s %s", s.updated, data.lastUpdateTime.c_str());
   } else {
     lcd.setTextColor(TFT_ORANGE, TFT_BLACK);
-    lcd.print("Offline - showing last known data");
+    lcd.print(s.offline);
   }
 
   lcd.endWrite();
