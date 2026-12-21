@@ -4,7 +4,7 @@
 
 #if SCREEN_DRIVER_AXS15231B
 #include <Arduino_GFX_Library.h>
-#include "driver/ledc.h"  // real PWM backlight dimming — see setBrightness() below
+#include <Wire.h>  // touch is I2C on this board, not a simple INT pin — see checkTouchPress()
 #else
 #include <LovyanGFX.hpp>
 #endif
@@ -91,6 +91,42 @@ public:
 LGFX lcd;
 #endif
 
+#if SCREEN_DRIVER_AXS15231B
+// ----------------------------------------------------------------------------
+// Touch (AXS15231B, in-cell/TDDI — reported over I2C, not a GPIO INT line).
+// Command + decode logic from the ESPHome axs15231 driver via community
+// research on this exact board; not derived from LovyanGFX/Arduino_GFX,
+// which don't expose this chip's touch at all.
+// ----------------------------------------------------------------------------
+
+const uint8_t AXS_TOUCH_ADDR = 0x3B;
+const uint8_t AXS_READ_TOUCHPAD_CMD[11] = {
+    0xB5, 0xAB, 0xA5, 0x5A, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00};
+
+void touchBegin() {
+  Wire.begin(4, 8);  // SDA, SCL — NOT this chip's Arduino-default I2C pins
+  Wire.setClock(400000);
+}
+
+// Raw read in the panel's native portrait coordinates (x 0-319, y 0-479).
+// We don't currently need the coordinates (only "was it touched"), but
+// decode them anyway since the no-touch/garbage rejection depends on them.
+bool touchReadRaw(uint16_t &x, uint16_t &y) {
+  uint8_t d[8] = {0};
+  Wire.beginTransmission(AXS_TOUCH_ADDR);
+  Wire.write(AXS_READ_TOUCHPAD_CMD, sizeof(AXS_READ_TOUCHPAD_CMD));
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)AXS_TOUCH_ADDR, 8) != 8) return false;
+  for (int i = 0; i < 8; i++) d[i] = Wire.read();
+
+  if (d[0] != 0 || d[1] == 0) return false;  // no touch
+  x = ((d[2] & 0x0F) << 8) | d[3];
+  y = ((d[4] & 0x0F) << 8) | d[5];
+  if (x >= 320 || y >= 480) return false;  // reject garbage reads
+  return true;
+}
+#endif  // SCREEN_DRIVER_AXS15231B
+
 // ----------------------------------------------------------------------------
 // i18n — screen text only. FR strings are unaccented ASCII substitutes
 // (e.g. "Ressenti" has no accent and is fine; "Humidité" becomes "Humidite")
@@ -168,16 +204,21 @@ const uint8_t *iconFor(const String &condition) {
 // Brightness / night-mode state machine
 // ----------------------------------------------------------------------------
 
-const uint8_t DIM_LEVEL = 80;     // ~31%
+const uint8_t DIM_LEVEL = 50;     // ~25%
 const uint8_t BRIGHT_LEVEL = 255;
 
 #if SCREEN_DRIVER_AXS15231B
-// Backlight PWM, separate channel/timer from main.cpp's buzzer (channel 0 /
-// timer 0) so they can't collide if both ever ran — though NO_LED_BUZZER
-// means the buzzer never initializes its channel on this board anyway.
-const ledc_channel_t BL_CHANNEL = LEDC_CHANNEL_1;
-const ledc_timer_t BL_TIMER = LEDC_TIMER_1;
-const ledc_mode_t BL_MODE = LEDC_LOW_SPEED_MODE;
+// Backlight PWM via Arduino's ledcSetup/ledcAttachPin/ledcWrite — the
+// arduino-esp32 2.x API (this project is pinned to espressif32@6.7.0, which
+// bundles 2.0.16). Deliberately NOT the ESP-IDF native driver/ledc.h calls
+// the buzzer uses elsewhere: a from-scratch IDF-level config didn't
+// visibly dim anything on real hardware, so this switches to the
+// specifically-validated-for-this-board path instead of re-guessing.
+// IMPORTANT: nothing else may call pinMode()/digitalWrite()/analogWrite()
+// on GPIO1 after this — any of those detach the PWM and leave it stuck on.
+const int BL_CHANNEL = 1;
+const int BL_FREQ = 5000;
+const int BL_RES_BITS = 8;  // 0-255, matches DIM_LEVEL/BRIGHT_LEVEL
 #endif
 
 const int NIGHT_START_MIN = 21 * 60;  // 21:00
@@ -194,25 +235,11 @@ void init() {
 #if SCREEN_DRIVER_AXS15231B
   lcd->begin();
 
-  ledc_timer_config_t blTimer = {
-    .speed_mode = BL_MODE,
-    .duty_resolution = LEDC_TIMER_8_BIT,  // 0-255, matches DIM_LEVEL/BRIGHT_LEVEL
-    .timer_num = BL_TIMER,
-    .freq_hz = 5000,
-    .clk_cfg = LEDC_AUTO_CLK
-  };
-  ESP_ERROR_CHECK(ledc_timer_config(&blTimer));
+  ledcSetup(BL_CHANNEL, BL_FREQ, BL_RES_BITS);
+  ledcAttachPin(TFT_PIN_BL, BL_CHANNEL);
+  ledcWrite(BL_CHANNEL, BRIGHT_LEVEL);  // full brightness until the first schedule check
 
-  ledc_channel_config_t blChannel = {
-    .gpio_num = TFT_PIN_BL,
-    .speed_mode = BL_MODE,
-    .channel = BL_CHANNEL,
-    .intr_type = LEDC_INTR_DISABLE,
-    .timer_sel = BL_TIMER,
-    .duty = BRIGHT_LEVEL,  // full brightness until the first schedule check
-    .hpoint = 0
-  };
-  ESP_ERROR_CHECK(ledc_channel_config(&blChannel));
+  touchBegin();
 #else
   lcd.init();
   lcd.setColorDepth(16);
@@ -239,8 +266,13 @@ void setLanguage(Lang lang) {
 
 void setBrightness(uint8_t level) {
 #if SCREEN_DRIVER_AXS15231B
-  ledc_set_duty(BL_MODE, BL_CHANNEL, level);
-  ledc_update_duty(BL_MODE, BL_CHANNEL);
+  if (level == 0) {
+    // Draw black before cutting the backlight so there's no ghost glow
+    // during the fade-out (per community notes on this panel).
+    lcd->fillScreen(RGB565_BLACK);
+    lcd->flush();
+  }
+  ledcWrite(BL_CHANNEL, level);
 #else
   lcd.setBrightness(level);
 #endif
@@ -250,6 +282,34 @@ void notifyTouch() {
   lastTouchMillis = millis();
   setBrightness(BRIGHT_LEVEL);
 }
+
+#if SCREEN_DRIVER_AXS15231B
+bool checkTouchPress() {
+  static unsigned long lastPollMs = 0;
+  static int consecutiveHits = 0;
+  static bool pressFired = false;  // true while the current press was already reported
+
+  unsigned long now = millis();
+  if (now - lastPollMs < 25) return false;  // rate-limit I2C polling to ~40Hz
+  lastPollMs = now;
+
+  uint16_t x, y;
+  bool touched = touchReadRaw(x, y);
+
+  if (!touched) {
+    consecutiveHits = 0;
+    pressFired = false;
+    return false;
+  }
+
+  if (consecutiveHits < 2) consecutiveHits++;
+  if (consecutiveHits >= 2 && !pressFired) {
+    pressFired = true;
+    return true;  // fresh, debounced press — fires once, not per poll while held
+  }
+  return false;
+}
+#endif
 
 void updateBrightnessSchedule(int hour, int minute) {
   // Recently touched (within the last minute-ish) — stay awake/bright
@@ -327,6 +387,14 @@ void drawMainScreen(const WeatherData &data) {
   // Weather icon, top-right
   lcd->drawBitmap(TFT_WIDTH - ICON_W - 15, 15, icon, ICON_W, ICON_H, RGB565_WHITE);
 
+  // Date/time, small, in the gap between the temperature and the icon.
+  // Fixed-width "DD/MM HH:MM" (11 chars) at textSize(2) = 132px — checked
+  // against the widest realistic temperature ("-15°C") so it can't collide
+  // with either neighbor; not a dynamic risk since the format is fixed.
+  lcd->setTextSize(2);
+  lcd->setCursor(280, 40);
+  lcd->print(data.dateTimeShort);
+
   lcd->setTextSize(3);
   lcd->setCursor(20, ROW_CONDITION);
   lcd->print(conditionLabel(data.condition));
@@ -380,6 +448,13 @@ void drawMainScreen(const WeatherData &data) {
   lcd.drawBitmap(TFT_WIDTH - ICON_W - 15, 15, icon, ICON_W, ICON_H, TFT_WHITE);
 
   lcd.setFont(nullptr);  // back to default GFX font for setTextSize-based scaling below
+
+  // Date/time, small, in the gap between the temperature and the icon —
+  // same fixed-width "DD/MM HH:MM" layout as the AXS driver above.
+  lcd.setTextSize(2);
+  lcd.setCursor(280, 40);
+  lcd.print(data.dateTimeShort);
+
   lcd.setTextSize(3);
   lcd.setCursor(20, ROW_CONDITION);
   lcd.print(conditionLabel(data.condition));

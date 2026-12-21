@@ -28,6 +28,8 @@ struct WeatherData {
   float dayMinC = 0;
   float dayMaxC = 0;
   int dayWeatherCode = -1;
+
+  String dateTimeShort;  // e.g. "21/12 14:32", shown on the temperature row
 };
 
 // Initializes the panel + backlight. Call once from setup().
@@ -58,9 +60,18 @@ void updateBrightnessSchedule(int hour, int minute);
 // Call on every confirmed touch. Immediately brightens, and tells
 // updateBrightnessSchedule() to hold that brightness for ~60s even if the
 // night-mode window says it should be off — this is how "off at night,
-// wakes on touch" works on the diymore board (confirmed touch INT pin) and
-// the ILI9488 breadboard (touch pin not yet confirmed — ask before wiring).
+// wakes on touch" works.
 void notifyTouch();
+
+#if SCREEN_DRIVER_AXS15231B
+// The AXS15231B is an in-cell (TDDI) controller: touch is reported over I2C
+// (addr 0x3B, SDA=4/SCL=8 — NOT the board's QSPI pins, and NOT a simple INT
+// GPIO like the potato's capacitive pad). Polls at most once per ~25ms
+// internally; call this every loop() iteration and it self-rate-limits.
+// Returns true exactly once per confirmed press (debounced: 2 consecutive
+// valid reads), not on every poll while held down.
+bool checkTouchPress();
+#endif
 
 // FR strings are unaccented ASCII (no custom font loaded yet — see
 // NO_ACCENTED_FONT note in display_driver.cpp). Defaults to EN; main.cpp

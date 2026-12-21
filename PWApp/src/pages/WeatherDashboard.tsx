@@ -187,6 +187,7 @@ export const WeatherDashboard = () => {
               <WeatherPotato
                 condition={weather.condition}
                 temperature={weather.temperature}
+                onRefresh={loading ? undefined : fetchWeather}
               />
 
               {weather.extended ? (

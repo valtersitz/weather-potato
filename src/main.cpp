@@ -2144,8 +2144,15 @@ void loop() {
     // Night-mode/brightness schedule: checked once a minute, as requested —
     // a touch (see notifyTouch() in the touch block below) overrides this
     // for ~60s regardless of what this check would otherwise set.
+    // 5s, not 60s: this check runs on its own fixed schedule, independent of
+    // when a touch happens — at 60s granularity, reverting from a touch's
+    // BRIGHT level back to DIM could take up to ~120s (two unaligned cycles)
+    // instead of ~60s. The night-mode window itself doesn't need tighter
+    // precision than a minute, but "how fast does it dim back down after a
+    // touch" clearly reads as "not working" to someone watching for exactly
+    // 60s, so check often even though we only act on hour/minute boundaries.
     static unsigned long lastBrightnessCheck = 0;
-    const unsigned long brightnessCheckMs = 60UL * 1000UL;
+    const unsigned long brightnessCheckMs = 5UL * 1000UL;
     if (lastBrightnessCheck == 0 || millis() - lastBrightnessCheck >= brightnessCheckMs) {
       lastBrightnessCheck = millis();
       Display::updateBrightnessSchedule(timeinfo.tm_hour, timeinfo.tm_min);
@@ -2154,9 +2161,36 @@ void loop() {
 #endif
 
 #if !NO_CAP_TOUCH
-  // Handles both the potato's capacitive pad AND a screen's touch-controller
-  // INT line (see CAP_SENSOR_PIN/CAP_SENSOR_ACTIVE_LOW above) — same
-  // debounce, different action taken on a confirmed touch.
+#if SCREEN_DRIVER_AXS15231B
+  // AXS15231B touch is I2C-polled (see Display::checkTouchPress(), which
+  // handles its own debounce) — CAP_SENSOR_PIN/CAP_SENSOR_ACTIVE_LOW don't
+  // apply to this board; it's an in-cell TDDI controller, not a GPIO INT line.
+  {
+    static unsigned long lastFetchTime = 0;
+    unsigned long currentTime = millis();
+
+    if (Display::checkTouchPress()) {
+      Serial.println("[Touch] Screen touched — waking/brightening");
+      Display::notifyTouch();  // respond immediately regardless of fetch cooldown below
+
+      if (currentTime - lastFetchTime > 10000) {
+        lastFetchTime = currentTime;
+        if (WiFi.status() == WL_CONNECTED) {
+          getWeatherForecast(weatherSymbol, currentTemperature);
+          interpretWeatherSymbol(weatherSymbol, currentTemperature);
+          Display::drawMainScreen(buildScreenData(true));
+          pushWeatherToPWA();
+        } else {
+          Serial.println("WiFi not connected, skipping weather fetch");
+        }
+      }
+    }
+  }
+
+#else
+  // Potato's capacitive pad (GPIO15, active HIGH). Also where an ILI9488
+  // touch pin would plug in once its controller/pinout is known — see
+  // NO_CAP_TOUCH on that env in platformio.ini.
   // Debounce: signal must be active for 50 ms before triggering.
   // After trigger, 10 s cooldown to prevent repeated firing.
   static unsigned long lastTouchTime  = 0;
@@ -2202,6 +2236,7 @@ void loop() {
   } else {
     touchActiveStart = 0; // reset if signal drops below threshold
   }
+#endif  // SCREEN_DRIVER_AXS15231B
 #endif  // !NO_CAP_TOUCH
 
   // Continue animation if active (skip while factory-reset indicator is running)
@@ -2366,6 +2401,15 @@ Display::WeatherData buildScreenData(bool wifiConnected) {
   d.dayMaxC = extendedWeather.dayMaxC;
   d.dayWeatherCode = extendedWeather.dayWeatherCode;
   d.lastUpdateTime = extendedWeather.lastUpdateHHMM;
+
+  // Compact, locale-neutral "DD/MM HH:MM" — numeric on purpose, so it works
+  // identically in both languages without needing month-name strings (which
+  // would mean more unaccented-vs-accented decisions to make right now).
+  char dtBuf[12];
+  snprintf(dtBuf, sizeof(dtBuf), "%02d/%02d %02d:%02d",
+           timeinfo.tm_mday, timeinfo.tm_mon + 1, timeinfo.tm_hour, timeinfo.tm_min);
+  d.dateTimeShort = String(dtBuf);
+
   return d;
 }
 #endif

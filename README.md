@@ -50,7 +50,7 @@ Touch is a wake/brighten signal on screen builds (`Display::notifyTouch()`), not
 - Two independent paths exist:
   1. **Remote, relay-triggered** (`ota_request` WS message → `performOTA()` downloads + flashes from a URL). Token check was **commented out** with a `TODO: uncomment before production` note — re-enabled this session since nothing currently depends on the disabled state (no PWA UI sends a token yet).
   2. **Local manual upload** (`/ota` + `/otaUpdate` HTTP form, same-WiFi-network only). **No authentication at all** — anyone on the household WiFi can upload arbitrary firmware. Flagged, not yet fixed — needs a decision on the auth mechanism (URL token param? Basic auth?) before this is safe to rely on.
-- No PWA trigger UI exists for remote OTA yet — the protocol/firmware side works, nothing calls it from the app.
+- PWA trigger UI now exists: `/ota-admin` (unlisted route, not linked from any menu, own localStorage password gate — see `OtaAdmin.tsx`). Firmware hosting is GitHub Releases (attach the `.bin` to a release, paste the asset URL into the page). The OTA token still has to be read off the device's serial monitor and pasted in manually — no remote way to retrieve it yet.
 
 ## Known gaps / upcoming TODO
 
@@ -58,7 +58,8 @@ Touch is a wake/brighten signal on screen builds (`Display::notifyTouch()`), not
 - **Accented French font** — current FR text is ASCII-only. Both LovyanGFX and Arduino_GFX bundle u8g2 font examples with real Latin-1 glyph data (confirmed via their installed library sources, not assumed), but exact per-font glyph coverage needs verification and another hardware round-trip. Deferred as a discrete follow-up, not started.
 - **Local OTA endpoint has no auth** (see above).
 - **PWA not deployed to production** — all of this session's work (bilingual dashboard, mirror card, language sync) only exists on `feature/bedside-tft-screen` and/or local dev. The installed/bookmarked production PWA is still pre-session code. This is also why the device-language toggle "doesn't work" from the PWA — the code that calls it was never deployed, not a bug.
-- **Brightness is on/off only on the diymore board** — no PWM dimming wired up yet (LovyanGFX/breadboard path has real PWM already).
+- **Diymore board touch + PWM dimming now work** (I2C touch via AXS15231B's actual protocol, Arduino `ledcSetup`/`ledcAttachPin` for real backlight PWM — both initial approaches were wrong, fixed from community research on this exact board).
+- **OTA admin page's password is a hardcoded placeholder** (`ADMIN_PASSWORD` in `OtaAdmin.tsx`) — change it before relying on this for anything. It's a convenience gate, not real auth; the device's `otaToken` check is still the actual security boundary.
 - Family photo on screen — requested, explicitly deferred as a "for future" idea.
 - `PROPOSED_MAIN_CPP.md` in the repo root is a stale early draft (pre-dates almost everything above) — safe to delete, kept for now since removing it wasn't explicitly requested.
 

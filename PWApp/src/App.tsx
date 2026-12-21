@@ -5,6 +5,7 @@ import { WeatherDashboard } from './pages/WeatherDashboard';
 import { MapPage } from './pages/MapPage';
 import { TestPage } from './pages/TestPage';
 import { MyPotatoesPage } from './pages/MyPotatoesPage';
+import { OtaAdmin } from './pages/OtaAdmin';
 import { loadPotatoConfig } from './services/localConnectionService';
 
 function App() {
@@ -51,6 +52,12 @@ function App() {
             </ProtectedRoute>
           }
         />
+
+        {/* Unlisted OTA admin tool — own password gate, deliberately not
+            linked from any menu and not wrapped in ProtectedRoute (it
+            targets arbitrary potatoes, not necessarily this browser's own
+            onboarded device). */}
+        <Route path="/ota-admin" element={<OtaAdmin />} />
 
         {/* Fallback */}
         <Route path="*" element={<Navigate to="/" replace />} />

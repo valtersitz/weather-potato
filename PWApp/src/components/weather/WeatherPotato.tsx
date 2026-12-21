@@ -3,12 +3,13 @@ import { useEffect, useState } from 'react';
 interface WeatherPotatoProps {
   condition: string;
   temperature: number;
+  onRefresh?: () => void;
 }
 
 /**
  * Cute potato character that changes based on weather conditions
  */
-export const WeatherPotato = ({ condition, temperature }: WeatherPotatoProps) => {
+export const WeatherPotato = ({ condition, temperature, onRefresh }: WeatherPotatoProps) => {
   const [bounce, setBounce] = useState(false);
 
   useEffect(() => {
@@ -113,9 +114,14 @@ export const WeatherPotato = ({ condition, temperature }: WeatherPotatoProps) =>
   return (
     <div className="flex flex-col items-center justify-center py-6">
       {/* Potato body with accessory overlaid at the top */}
-      <div className="relative" style={{ width: '180px', height: '180px' }}>
+      <div
+        className="relative"
+        style={{ width: '180px', height: '180px' }}
+        onClick={onRefresh}
+        title={onRefresh ? 'Tap to refresh weather' : undefined}
+      >
         <div
-          className={`filter drop-shadow-2xl bg-gradient-to-br ${potato.color} rounded-full w-full h-full flex items-center justify-center ${bounce ? 'animate-bounce' : ''}`}
+          className={`filter drop-shadow-2xl bg-gradient-to-br ${potato.color} rounded-full w-full h-full flex items-center justify-center ${bounce ? 'animate-bounce' : ''} ${onRefresh ? 'cursor-pointer select-none transition-transform active:scale-90 hover:scale-105' : ''}`}
           style={{ transition: 'transform 0.3s ease' }}
         >
           <span className="text-7xl">{potato.body}</span>
