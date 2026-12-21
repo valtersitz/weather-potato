@@ -2118,7 +2118,17 @@ void loop() {
   // schedule instead of waiting for a touch (unlike the potato's LED,
   // which only animates on press). 15 min, aligned to boot rather than
   // wall-clock quarter hours for this first pass.
-  {
+  //
+  // Gated on wifiSSID (credentials ever saved), NOT on current connection
+  // status: this was the actual bug behind "onboarding screen replaced by
+  // 0°C and null data" — the block used to run unconditionally, so 30s
+  // after drawSetupScreen() ran, this overwrote it with a weather screen
+  // built from data that was never fetched (temp=0, condition="", etc.),
+  // even though the device was still waiting for its first-ever pairing.
+  // Once credentials exist, WiFi dropping later correctly falls through to
+  // the last-known-data + offline banner instead — that's the distinction
+  // "never onboarded" vs "onboarded but currently offline" needs.
+  if (wifiSSID.length() > 0) {
     bool wifiUp = (WiFi.status() == WL_CONNECTED);
 
     static unsigned long lastScreenFetch = 0;
