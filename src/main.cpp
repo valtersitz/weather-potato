@@ -216,7 +216,7 @@ ExtendedWeather extendedWeather;
 
 // "en" or "fr" — screen-only setting (PWA's own UI language is separate,
 // stored client-side; this is what the physical display renders).
-String screenLanguage = "en";
+String screenLanguage = "fr";
 #endif
 
 // NTP
@@ -1275,6 +1275,9 @@ void performOTA(const String& firmwareUrl) {
   HTTPClient http;
   http.begin(secureClient, firmwareUrl);
   http.setTimeout(60000);  // 60 s for large downloads
+  // GitHub Release asset URLs always 302-redirect to objects.githubusercontent.com —
+  // HTTPClient does not follow redirects unless told to.
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
   int httpCode = http.GET();
   if (httpCode != HTTP_CODE_OK) {
